@@ -163,7 +163,11 @@ async def test_state_returns_hint_and_call_id(client):
     server._current_call_id = "abc123"
     resp = await client.get("/state", headers=TOKEN_HEADER)
     assert resp.status == 200
-    assert await resp.json() == {"hint": "draw a cat", "call_id": "abc123"}
+    assert await resp.json() == {
+        "hint": "draw a cat",
+        "call_id": "abc123",
+        "has_image": False,
+    }
 
 
 async def test_state_refreshes_heartbeat(client):

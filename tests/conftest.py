@@ -8,6 +8,7 @@ def _reset_state() -> None:
     server._pending_future = None
     server._current_hint = ""
     server._current_call_id = ""
+    server._current_image = None
     server._last_heartbeat = 0.0
 
 

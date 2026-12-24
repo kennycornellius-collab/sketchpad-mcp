@@ -14,7 +14,7 @@
   <div id="action-bar">
     <button id="close-btn">Close tab</button>
     <span id="status"></span>
-    <button id="send-btn">Send to Claude</button>
+    <button id="send-btn" disabled>Send to Claude</button>
   </div>
 
   <script src="https://cdn.jsdelivr.net/npm/react@18.2.0/umd/react.production.min.js"
@@ -35,6 +35,9 @@
     } else {
       hintBar.style.display = 'none';
     }
+
+    // Longest side, in pixels, of a placed image and of the exported PNG.
+    const MAX_SIDE = 2000;
 
     let excalidrawAPI = null;
 
@@ -57,6 +60,8 @@
           appState: { ...excalidrawAPI.getAppState(), exportBackground: true },
           files: excalidrawAPI.getFiles(),
           mimeType: 'image/png',
+          // Only ever scales down; small sketches keep their natural size.
+          maxWidthOrHeight: MAX_SIDE,
         });
 
         const buffer = await blob.arrayBuffer();
@@ -85,11 +90,79 @@
 
     let lastCallId = null;
 
+    function readAsDataURL(blob) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(blob);
+      });
+    }
+
+    // Replaces the drawing with the image the agent wants marked up.
+    async function loadImage(callId) {
+      btn.disabled = true;
+      status.textContent = 'Loading image…';
+
+      try {
+        const res = await fetch('/image', { headers: { 'X-Canvas-Token': token } });
+        if (!res.ok) throw new Error(`Server returned ${res.status}`);
+        const blob = await res.blob();
+        const dataURL = await readAsDataURL(blob);
+
+        const img = new Image();
+        img.src = dataURL;
+        try {
+          await img.decode();
+        } catch (_) {
+          throw new Error('The file is damaged or not a readable image');
+        }
+
+        if (callId !== lastCallId) return; // a newer call took over meanwhile
+
+        const scale = Math.min(1, MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
+        const fileId = callId;
+        excalidrawAPI.addFiles([{ id: fileId, dataURL, mimeType: blob.type, created: Date.now() }]);
+        const elements = ExcalidrawLib.convertToExcalidrawElements([{
+          type: 'image',
+          fileId,
+          status: 'saved',
+          x: 0,
+          y: 0,
+          width: img.naturalWidth * scale,
+          height: img.naturalHeight * scale,
+          locked: true,
+        }]);
+
+        // The image gets its own undo step, so Ctrl+Z brings the old drawing back.
+        // Without one, undoing the first stroke would take the image with it. On an
+        // untouched canvas there is nothing to go back to, so clear the history and
+        // make the image the point undo stops at.
+        if (excalidrawAPI.getSceneElementsIncludingDeleted().length === 0) {
+          excalidrawAPI.history.clear();
+        }
+        excalidrawAPI.updateScene({ elements, commitToHistory: true });
+        excalidrawAPI.scrollToContent(elements, {
+          fitToViewport: true,
+          viewportZoomFactor: 0.85, // keeps the image clear of the toolbar
+          animate: false,
+        });
+        status.textContent = '';
+      } catch (err) {
+        if (callId !== lastCallId) return;
+        status.textContent = `Could not load the image: ${err.message}. You can still draw and send.`;
+      }
+      btn.disabled = false;
+    }
+
     async function pollState() {
       try {
         const res = await fetch('/state', { headers: { 'X-Canvas-Token': token } });
         if (!res.ok) return;
         const data = await res.json();
+        // Until Excalidraw is ready, leave the call unrecorded so a later poll
+        // picks it up; otherwise its image would be skipped.
+        if (!excalidrawAPI) return;
         if (data.call_id && data.call_id !== lastCallId) {
           lastCallId = data.call_id;
           if (data.hint) {
@@ -98,8 +171,12 @@
           } else {
             hintBar.style.display = 'none';
           }
-          btn.disabled = false;
-          status.textContent = '';
+          if (data.has_image) {
+            await loadImage(data.call_id);
+          } else {
+            btn.disabled = false;
+            status.textContent = '';
+          }
         }
       } catch (_) {}
     }

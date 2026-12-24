@@ -7,6 +7,8 @@ import urllib.parse
 import uuid
 import webbrowser
 from importlib.resources import files
+from pathlib import Path
+from typing import NamedTuple
 
 from aiohttp import web
 from mcp import types
@@ -23,7 +25,10 @@ app = Server(
         "receive the image plus a prompt to produce a text description of it. Invoke "
         "either tool when the user's visual intent is "
         "ambiguous, when they want to sketch a UI layout or diagram, annotate an image, "
-        "or communicate anything that is faster to draw than to describe in words."
+        "or communicate anything that is faster to draw than to describe in words. "
+        "To let the user mark up an existing screenshot or image file, pass its absolute "
+        "path as image_path: it opens on the canvas, the user draws on top of it, and the "
+        "marked-up image comes back."
     ),
 )
 
@@ -32,6 +37,13 @@ app = Server(
 # authenticate against /state, /submit, or /cancel.
 _SESSION_TOKEN = secrets.token_hex(16)
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+
+
+class _CanvasImage(NamedTuple):
+    data: bytes
+    mime_type: str
+
 
 _session_active: bool = False
 _runner: web.AppRunner | None = None
@@ -40,7 +52,64 @@ _port: int = 0
 _pending_future: "asyncio.Future[str | None] | None" = None
 _current_hint: str = ""
 _current_call_id: str = ""
+# Image the user is marking up in the current call; None for a plain sketch.
+_current_image: _CanvasImage | None = None
 _last_heartbeat: float = 0.0
+
+
+# ---------------------------------------------------------------------------
+# Loading an image to mark up
+# ---------------------------------------------------------------------------
+
+def _detect_image_type(data: bytes) -> str | None:
+    """Return the MIME type of a supported image from its leading bytes."""
+    if data.startswith(_PNG_MAGIC):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _load_image(image_path: str) -> _CanvasImage:
+    """Read and validate the image at image_path, raising ValueError if unusable."""
+    # Checked before touching the filesystem: on Windows, merely opening a UNC path
+    # makes the machine authenticate to whatever server the path names.
+    if image_path[:2].replace("\\", "/") == "//":
+        raise ValueError(
+            f"image_path must be a local file, not a network path: {image_path}"
+        )
+
+    path = Path(image_path)
+    if not path.is_absolute():
+        raise ValueError(f"image_path must be an absolute path, got: {image_path!r}")
+
+    try:
+        if not path.exists():
+            raise ValueError(f"image_path does not exist: {image_path}")
+        if not path.is_file():
+            raise ValueError(f"image_path is not a file: {image_path}")
+        with path.open("rb") as f:
+            data = f.read(_MAX_IMAGE_BYTES + 1)
+    except OSError as exc:
+        raise ValueError(
+            f"Could not read image_path {image_path}: {exc.strerror or exc}"
+        ) from exc
+
+    if len(data) > _MAX_IMAGE_BYTES:
+        raise ValueError(
+            f"Image is too large (max {_MAX_IMAGE_BYTES // (1024 * 1024)} MB): {image_path}"
+        )
+
+    mime_type = _detect_image_type(data)
+    if mime_type is None:
+        raise ValueError(
+            f"Not a supported image (PNG, JPEG, WebP, or GIF): {image_path}"
+        )
+    return _CanvasImage(data, mime_type)
 
 
 # ---------------------------------------------------------------------------
@@ -111,7 +180,28 @@ async def _handle_state(request: web.Request) -> web.Response:
         return web.Response(status=403, text="Invalid or missing session token")
 
     _last_heartbeat = time.monotonic()
-    return web.json_response({"hint": _current_hint, "call_id": _current_call_id})
+    return web.json_response(
+        {
+            "hint": _current_hint,
+            "call_id": _current_call_id,
+            "has_image": _current_image is not None,
+        }
+    )
+
+
+async def _handle_image(request: web.Request) -> web.Response:
+    if not _token_ok(request):
+        return web.Response(status=403, text="Invalid or missing session token")
+
+    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+    if _current_image is None:
+        return web.Response(status=404, text="No image for this canvas", headers=headers)
+
+    return web.Response(
+        body=_current_image.data,
+        content_type=_current_image.mime_type,
+        headers=headers,
+    )
 
 
 def _build_app() -> web.Application:
@@ -122,6 +212,7 @@ def _build_app() -> web.Application:
     http_app.router.add_post("/submit", _handle_submit)
     http_app.router.add_post("/cancel", _handle_cancel)
     http_app.router.add_get("/state", _handle_state)
+    http_app.router.add_get("/image", _handle_image)
     return http_app
 
 
@@ -138,6 +229,16 @@ async def ensure_server_running() -> None:
 
 
 
+_IMAGE_PATH_SCHEMA = {
+    "type": "string",
+    "description": (
+        "Optional absolute path to a local image (PNG, JPEG, WebP, or GIF, max 20 MB) "
+        "for the user to draw on, such as a screenshot. It replaces whatever is "
+        "currently on the canvas."
+    ),
+}
+
+
 @app.list_tools()
 async def list_tools() -> list[types.Tool]:
     return [
@@ -147,6 +248,8 @@ async def list_tools() -> list[types.Tool]:
                 "Opens a drawing canvas in the user's browser for them to sketch. "
                 "Use when the user's visual description is ambiguous, when they want "
                 "to sketch a UI/layout, or when they explicitly ask to draw. "
+                "Pass image_path to open a screenshot or other image for them to mark "
+                "up, e.g. to circle what is wrong or point at what to change. "
                 "Returns the resulting image."
             ),
             inputSchema={
@@ -155,7 +258,8 @@ async def list_tools() -> list[types.Tool]:
                     "hint": {
                         "type": "string",
                         "description": "Optional reminder shown above the canvas.",
-                    }
+                    },
+                    "image_path": _IMAGE_PATH_SCHEMA,
                 },
             },
         ),
@@ -166,7 +270,8 @@ async def list_tools() -> list[types.Tool]:
                 "image together with a prompt instructing the agent to describe it in "
                 "text. Use instead of open_canvas when a reusable text description of "
                 "the sketch is useful alongside the image — e.g. to save to a file or "
-                "pass to a later non-vision step. Requires a vision-capable agent."
+                "pass to a later non-vision step. Pass image_path to have the user mark up "
+                "an existing screenshot or image. Requires a vision-capable agent."
             ),
             inputSchema={
                 "type": "object",
@@ -174,7 +279,8 @@ async def list_tools() -> list[types.Tool]:
                     "hint": {
                         "type": "string",
                         "description": "Optional reminder shown above the canvas.",
-                    }
+                    },
+                    "image_path": _IMAGE_PATH_SCHEMA,
                 },
             },
         ),
@@ -184,7 +290,8 @@ async def list_tools() -> list[types.Tool]:
 
 @app.call_tool()
 async def call_tool(name: str, arguments: dict) -> list[types.ContentBlock]:
-    global _session_active, _current_hint, _current_call_id, _pending_future
+    global _session_active, _current_hint, _current_call_id, _current_image
+    global _pending_future
 
     if name not in ("open_canvas", "describe_sketch"):
         raise ValueError(f"Unknown tool: {name}")
@@ -195,12 +302,23 @@ async def call_tool(name: str, arguments: dict) -> list[types.ContentBlock]:
             "Please submit or close the existing canvas before opening a new one."
         )
 
+    # Claimed before the first await so two concurrent calls can't both get in.
     _session_active = True
 
     try:
+        arguments = arguments or {}
+        hint = arguments.get("hint", "")
+        image_path = arguments.get("image_path")
+
+        # Validate first: a bad path should fail without opening a browser tab.
+        image = None
+        if image_path is not None:
+            image = await asyncio.to_thread(_load_image, image_path)
+
         await ensure_server_running()
 
-        hint = (arguments or {}).get("hint", "")
+        # The page reacts to a new call_id, so everything it reads goes in first.
+        _current_image = image
         _current_hint = hint
         _current_call_id = uuid.uuid4().hex
         _pending_future = asyncio.get_running_loop().create_future()
@@ -220,6 +338,7 @@ async def call_tool(name: str, arguments: dict) -> list[types.ContentBlock]:
                 "Canvas timed out after 600 seconds with no submission."
             )
     finally:
+        _current_image = None
         _session_active = False
 
     if base64_png is None:
@@ -237,12 +356,17 @@ async def call_tool(name: str, arguments: dict) -> list[types.ContentBlock]:
     if name == "open_canvas":
         return [types.ImageContent(type="image", data=base64_png, mimeType="image/png")]
 
+    submitted = (
+        "The user has submitted a sketch. "
+        if image is None
+        else "The user has marked up the image you opened. "
+    )
     return [
         types.ImageContent(type="image", data=base64_png, mimeType="image/png"),
         types.TextContent(
             type="text",
             text=(
-                "The user has submitted a sketch. "
+                f"{submitted}"
                 "Please describe it in detail — focus on the layout, shapes, labels, "
                 "and any visual intent that would help understand what they want to build or communicate."
             ),

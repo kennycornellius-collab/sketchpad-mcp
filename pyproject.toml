@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sketchpad-mcp"
-version = "1.0.0"
+version = "1.1.0"
 description = "MCP server that opens a drawing canvas in the browser and returns the sketch as an image"
 readme = "README.md"
 license = "MIT"

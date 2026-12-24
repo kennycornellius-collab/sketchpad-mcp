@@ -1,10 +1,16 @@
 # sketchpad-mcp
 
+<!-- mcp-name: io.github.kennycornellius-collab/sketchpad-mcp -->
+
 [![CI](https://github.com/kennycornellius-collab/sketchpad-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/kennycornellius-collab/sketchpad-mcp/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/sketchpad-mcp)](https://pypi.org/project/sketchpad-mcp/)
 
 A visual input tool for AI coding agents. You sketch; the agent reads the sketch.
 
 Most MCP drawing tools go **agent → human** (the agent generates a diagram for you to view). This one goes the other way: **human → agent**. Open a canvas, draw your idea, and the resulting image lands directly in the agent's context.
+
+Or start from a screenshot: the agent opens it on the canvas, you circle what's wrong, and it fixes what you marked.
+
+![A screenshot of a web page opens on the canvas, the misplaced button is circled, and Claude fixes it](https://raw.githubusercontent.com/kennycornellius-collab/sketchpad-mcp/main/docs/demo.gif)
 
 ---
 
@@ -77,6 +83,12 @@ Once registered, the tools are available in any Claude Code session.
 
 The canvas tab stays alive across calls in the same session — you can refine the same drawing across multiple back-and-forths without losing your work.
 
+**Mark up a screenshot** — give the agent an image file and ask to draw on it:
+
+> "Open C:\shots\checkout.png on the canvas, I'll circle what's broken."
+
+The image is locked in place so you can draw over it without moving it.
+
 ---
 
 ## Tools
@@ -87,7 +99,10 @@ Opens the Excalidraw canvas and returns the sketch as a PNG image directly into 
 
 Use this when the agent can accept images (Claude Code always can).
 
-**Optional parameter:** `hint` — a short reminder shown above the canvas (e.g. *"Sketch the dashboard layout"*).
+**Optional parameters:**
+
+- `hint` — a short reminder shown above the canvas (e.g. *"Sketch the dashboard layout"*).
+- `image_path` — absolute path to a local image to mark up. See [Marking up an image](#marking-up-an-image).
 
 ### `describe_sketch`
 
@@ -95,13 +110,21 @@ Same canvas flow, but returns the PNG **plus a prompt asking the agent to descri
 
 Use this when you want a reusable text representation of the sketch alongside the image — useful for saving the description to a file or passing it to a non-vision step later. Requires a vision-capable agent (Claude Code always is).
 
+Takes the same optional `hint` and `image_path` parameters.
+
+### Marking up an image
+
+- **Formats:** PNG, JPEG, WebP, and GIF (first frame), up to 20 MB. The type is detected from the file's content, not its extension. SVG is not supported.
+- **Paths:** must be absolute and local. Relative and network paths (`\\server\share`) are rejected.
+- **Replaces the canvas:** opening an image replaces the current drawing. Press Ctrl+Z to get the old drawing back.
+
 ---
 
 ## Canvas controls
 
 The canvas is a full Excalidraw instance — shapes, arrows, text, freehand, colors, undo/redo all work. A few things specific to sketchpad-mcp:
 
-- **Send to Claude** — submits the current canvas state as a PNG
+- **Send to Claude** — submits the current canvas state as a PNG, scaled down if needed to at most 2000 px on its longest side
 - **Close tab** — closes the browser tab when you're done with the session. If the agent is waiting on a sketch, closing the tab (button or browser X) tells it immediately that you've declined, instead of leaving it waiting for the timeout
 
 ---
